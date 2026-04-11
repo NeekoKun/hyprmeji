@@ -1,25 +1,82 @@
 #!/usr/bin/env python3
 
 import argparse
+import importlib
 import os
+import pathlib
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass
 
 from pywayland.client import Display
 from pywayland.protocol.wayland import WlCompositor, WlOutput, WlRegistry, WlShm
 
-try:
-	from pywayland.protocol.wlr_layer_shell_unstable_v1 import (
-		ZwlrLayerShellV1,
-		ZwlrLayerSurfaceV1,
+
+def _find_first_existing(candidates: list[str]) -> str | None:
+	for candidate in candidates:
+		if os.path.exists(candidate):
+			return candidate
+	return None
+
+
+def _ensure_layer_shell_protocol_xml() -> str:
+	local_xml = os.path.join(os.getcwd(), "wlr-layer-shell-unstable-v1.xml")
+	if os.path.exists(local_xml):
+		return local_xml
+
+	tmp = tempfile.NamedTemporaryFile(prefix="wlr-layer-shell-", suffix=".xml", delete=False)
+	tmp.close()
+	url = "https://raw.githubusercontent.com/swaywm/wlr-protocols/master/unstable/wlr-layer-shell-unstable-v1.xml"
+	urllib.request.urlretrieve(url, tmp.name)
+	return tmp.name
+
+
+def ensure_layer_shell_bindings(force_regen: bool = False) -> tuple[type, type]:
+	try:
+		module = importlib.import_module("pywayland.protocol.wlr_layer_shell_unstable_v1")
+		if not force_regen:
+			return module.ZwlrLayerShellV1, module.ZwlrLayerSurfaceV1
+	except ImportError:
+		pass
+
+	import pywayland
+
+	protocol_dir = pathlib.Path(pywayland.__file__).resolve().parent / "protocol"
+	wayland_xml = _find_first_existing(
+		[
+			"/usr/share/wayland/wayland.xml",
+			"/usr/share/qt6/wayland/protocols/wayland/wayland.xml",
+		]
 	)
-except ImportError as exc:  # pragma: no cover
-	raise SystemExit(
-		"Missing wlr layer shell protocol bindings. Install/generated bindings for "
-		"zwlr_layer_shell_unstable_v1 are required."
-	) from exc
+	xdg_shell_xml = _find_first_existing(
+		[
+			"/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
+			"/usr/share/qt6/wayland/protocols/xdg-shell/xdg-shell.xml",
+		]
+	)
+	if not wayland_xml or not xdg_shell_xml:
+		raise RuntimeError("Could not find required wayland/xdg-shell XML files on this system")
+
+	layer_shell_xml = _ensure_layer_shell_protocol_xml()
+	cmd = [
+		sys.executable,
+		"-m",
+		"pywayland.scanner",
+		"-i",
+		wayland_xml,
+		xdg_shell_xml,
+		layer_shell_xml,
+		"-o",
+		str(protocol_dir),
+	]
+	subprocess.run(cmd, check=True)
+
+	module = importlib.import_module("pywayland.protocol.wlr_layer_shell_unstable_v1")
+	module = importlib.reload(module)
+	return module.ZwlrLayerShellV1, module.ZwlrLayerSurfaceV1
 
 
 @dataclass
@@ -27,7 +84,7 @@ class Globals:
 	compositor: WlCompositor | None = None
 	shm: WlShm | None = None
 	output: WlOutput | None = None
-	layer_shell: ZwlrLayerShellV1 | None = None
+	layer_shell: object | None = None
 
 
 def probe_video(path: str) -> tuple[int, int, float]:
@@ -76,7 +133,29 @@ def spawn_ffmpeg_reader(path: str, width: int, height: int) -> subprocess.Popen[
 def main() -> int:
 	parser = argparse.ArgumentParser()
 	parser.add_argument("video", nargs="?", default="walk_left.mov")
+	parser.add_argument(
+		"--bootstrap-only",
+		action="store_true",
+		help="Generate/verify layer-shell bindings and exit",
+	)
+	parser.add_argument(
+		"--bootstrap-force",
+		action="store_true",
+		help="Regenerate layer-shell bindings even if present",
+	)
 	args = parser.parse_args()
+
+	try:
+		zwlr_layer_shell_v1, zwlr_layer_surface_v1 = ensure_layer_shell_bindings(
+			force_regen=args.bootstrap_force
+		)
+	except Exception as exc:
+		print(f"Failed to bootstrap layer-shell bindings: {exc}", file=sys.stderr)
+		return 1
+
+	if args.bootstrap_only:
+		print("Layer-shell protocol bindings ready")
+		return 0
 
 	video_path = os.path.abspath(args.video)
 	if not os.path.exists(video_path):
@@ -110,8 +189,8 @@ def main() -> int:
 			globals_state.shm = registry.bind(name, WlShm, 1)
 		elif interface == "wl_output" and globals_state.output is None:
 			globals_state.output = registry.bind(name, WlOutput, min(version, 3))
-		elif interface == ZwlrLayerShellV1.name:
-			globals_state.layer_shell = registry.bind(name, ZwlrLayerShellV1, 1)
+		elif interface == zwlr_layer_shell_v1.name:
+			globals_state.layer_shell = registry.bind(name, zwlr_layer_shell_v1, 1)
 
 	registry.dispatcher["global"] = handle_global
 
@@ -125,25 +204,25 @@ def main() -> int:
 	layer_surface = globals_state.layer_shell.get_layer_surface(
 		surface,
 		globals_state.output,
-		ZwlrLayerShellV1.layer.overlay,
+		zwlr_layer_shell_v1.layer.overlay,
 		"py-blit-overlay",
 	)
 	layer_surface.set_size(width, height)
 	layer_surface.set_anchor(
-		ZwlrLayerSurfaceV1.anchor.top
-		| ZwlrLayerSurfaceV1.anchor.bottom
-		| ZwlrLayerSurfaceV1.anchor.left
-		| ZwlrLayerSurfaceV1.anchor.right
+		zwlr_layer_surface_v1.anchor.top
+		| zwlr_layer_surface_v1.anchor.bottom
+		| zwlr_layer_surface_v1.anchor.left
+		| zwlr_layer_surface_v1.anchor.right
 	)
 	layer_surface.set_exclusive_zone(-1)
 	layer_surface.set_keyboard_interactivity(0)
 
-	def on_configure(_layer_surface: ZwlrLayerSurfaceV1, serial: int, _w: int, _h: int) -> None:
+	def on_configure(_layer_surface: object, serial: int, _w: int, _h: int) -> None:
 		nonlocal configured
 		_layer_surface.ack_configure(serial)
 		configured = True
 
-	def on_closed(_layer_surface: ZwlrLayerSurfaceV1) -> None:
+	def on_closed(_layer_surface: object) -> None:
 		nonlocal closed
 		closed = True
 
