@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass
+from typing import BinaryIO
 
 from pywayland.client import Display
 from pywayland.protocol.wayland import WlCompositor, WlOutput, WlRegistry, WlShm
@@ -120,19 +121,39 @@ def spawn_ffmpeg_reader(path: str, width: int, height: int) -> subprocess.Popen[
 		"-i",
 		path,
 		"-vf",
-		"zscale=matrixin=bt709:transferin=bt709:primariesin=bt709:matrix=bt709:transfer=bt709:primaries=bt709,format=bgra",
+		"zscale=matrixin=bt709:transferin=bt709:primariesin=bt709:matrix=bt709:transfer=bt709:primaries=bt709,format=rgba",
 		"-f",
 		"rawvideo",
 		"-pix_fmt",
-		"bgra",
+		"rgba",
 		"-",
 	]
 	return subprocess.Popen(cmd, stdout=subprocess.PIPE)
 
 
+def read_exact(stream: BinaryIO, size: int) -> bytes:
+	chunks: list[bytes] = []
+	remaining = size
+	while remaining > 0:
+		chunk = stream.read(remaining)
+		if not chunk:
+			return b""
+		chunks.append(chunk)
+		remaining -= len(chunk)
+	return b"".join(chunks)
+
+
 def main() -> int:
 	parser = argparse.ArgumentParser()
 	parser.add_argument("video", nargs="?", default="walk_left.mov")
+	parser.add_argument(
+		"--raw-stdin",
+		action="store_true",
+		help="Read raw RGBA frames from stdin instead of decoding a video file",
+	)
+	parser.add_argument("--width", type=int, help="Frame width for raw-stdin mode")
+	parser.add_argument("--height", type=int, help="Frame height for raw-stdin mode")
+	parser.add_argument("--fps", type=float, default=30.0, help="Frame rate for raw-stdin mode")
 	parser.add_argument(
 		"--bootstrap-only",
 		action="store_true",
@@ -157,12 +178,31 @@ def main() -> int:
 		print("Layer-shell protocol bindings ready")
 		return 0
 
-	video_path = os.path.abspath(args.video)
-	if not os.path.exists(video_path):
-		print(f"Video not found: {video_path}", file=sys.stderr)
-		return 1
+	ffmpeg_proc: subprocess.Popen[bytes] | None = None
+	frame_stream: BinaryIO
+	pace_frames = False
+	interrupted = False
 
-	width, height, fps = probe_video(video_path)
+	if args.raw_stdin:
+		if args.width is None or args.height is None:
+			print("--raw-stdin requires --width and --height", file=sys.stderr)
+			return 1
+		width, height = args.width, args.height
+		fps = args.fps
+		frame_stream = sys.stdin.buffer
+	else:
+		video_path = os.path.abspath(args.video)
+		if not os.path.exists(video_path):
+			print(f"Video not found: {video_path}", file=sys.stderr)
+			return 1
+
+		width, height, fps = probe_video(video_path)
+		ffmpeg_proc = spawn_ffmpeg_reader(video_path, width, height)
+		if ffmpeg_proc.stdout is None:
+			return 1
+		frame_stream = ffmpeg_proc.stdout
+		pace_frames = True
+
 	frame_duration = 1.0 / fps if fps > 0 else 1.0 / 30.0
 	stride = width * 4
 	frame_size = stride * height
@@ -201,6 +241,8 @@ def main() -> int:
 		return 1
 
 	surface = globals_state.compositor.create_surface()
+	input_region = globals_state.compositor.create_region()
+	surface.set_input_region(input_region)
 	layer_surface = globals_state.layer_shell.get_layer_surface(
 		surface,
 		globals_state.output,
@@ -235,46 +277,66 @@ def main() -> int:
 	if not configured or closed:
 		return 1
 
-	fd = os.memfd_create("pywayland-frame", os.MFD_CLOEXEC)
-	os.ftruncate(fd, frame_size)
-	shm_pool = globals_state.shm.create_pool(fd, frame_size)
-	buffer = shm_pool.create_buffer(0, width, height, stride, WlShm.format.argb8888)
+	fd: int | None = None
+	shm_pool = None
+	buffer = None
 
-	ffmpeg_proc = spawn_ffmpeg_reader(video_path, width, height)
-	if ffmpeg_proc.stdout is None:
-		return 1
+	try:
+		fd = os.memfd_create("pywayland-frame", os.MFD_CLOEXEC)
+		os.ftruncate(fd, frame_size)
+		shm_pool = globals_state.shm.create_pool(fd, frame_size)
+		buffer = shm_pool.create_buffer(0, width, height, stride, WlShm.format.argb8888)
 
-	with os.fdopen(os.dup(fd), "r+b", buffering=0) as mem:
-		next_frame_time = time.monotonic()
-		while not closed:
-			frame = ffmpeg_proc.stdout.read(frame_size)
-			if len(frame) < frame_size:
-				break
+		with os.fdopen(os.dup(fd), "r+b", buffering=0) as mem:
+			next_frame_time = time.monotonic()
+			while not closed:
+				frame = read_exact(frame_stream, frame_size)
+				if len(frame) != frame_size:
+					break
 
-			mem.seek(0)
-			mem.write(frame)
+				# Work around observed pipeline channel mismatch: swap G <-> A in RGBA bytes.
+				swizzled_frame = bytearray(frame)
+				swizzled_frame[1::4], swizzled_frame[3::4] = (
+					swizzled_frame[3::4],
+					swizzled_frame[1::4],
+				)
 
-			surface.attach(buffer, 0, 0)
-			surface.damage_buffer(0, 0, width, height)
-			surface.commit()
-			display.flush()
+				mem.seek(0)
+				mem.write(swizzled_frame)
 
-			next_frame_time += frame_duration
-			sleep_for = next_frame_time - time.monotonic()
-			if sleep_for > 0:
-				time.sleep(sleep_for)
+				surface.attach(buffer, 0, 0)
+				surface.damage_buffer(0, 0, width, height)
+				surface.commit()
+				display.flush()
 
-	ffmpeg_proc.terminate()
-	ffmpeg_proc.wait(timeout=2)
+				if pace_frames:
+					next_frame_time += frame_duration
+					sleep_for = next_frame_time - time.monotonic()
+					if sleep_for > 0:
+						time.sleep(sleep_for)
+	except KeyboardInterrupt:
+		interrupted = True
+	finally:
+		if ffmpeg_proc is not None:
+			if ffmpeg_proc.poll() is None:
+				ffmpeg_proc.terminate()
+			try:
+				ffmpeg_proc.wait(timeout=2)
+			except subprocess.TimeoutExpired:
+				ffmpeg_proc.kill()
 
-	buffer.destroy()
-	shm_pool.destroy()
-	os.close(fd)
-	layer_surface.destroy()
-	surface.destroy()
-	display.disconnect()
+		if buffer is not None:
+			buffer.destroy()
+		if shm_pool is not None:
+			shm_pool.destroy()
+		if fd is not None:
+			os.close(fd)
+		layer_surface.destroy()
+		input_region.destroy()
+		surface.destroy()
+		display.disconnect()
 
-	return 0
+	return 130 if interrupted else 0
 
 
 if __name__ == "__main__":
